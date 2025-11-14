@@ -1,0 +1,277 @@
+//go:build dev
+
+package devtool
+
+// Widget renders the interactive development widget.
+// This component is only included in builds with the "dev" tag.
+templ Widget() {
+	<!-- We use 'group' for the open/close state -->
+	<div id="dev-widget" class="group fixed bottom-5 right-5 font-sans text-sm z-[99999]">
+		<!-- Panel: Starts hidden, shows when parent has '.open' class -->
+		<div
+ 			id="dev-widget-panel"
+ 			class="absolute bottom-[calc(100%+10px)] right-0 w-80
+                    bg-[#1e1e1e] border border-gray-700 rounded-xl shadow-2xl
+                    text-gray-100 overflow-hidden
+                    invisible opacity-0 translate-y-2
+                    transition-all duration-200 ease-in-out
+                    group-[.open]:visible group-[.open]:opacity-100 group-[.open]:translate-y-0"
+		>
+			<div class="px-4 py-3 border-b border-gray-700 font-semibold">
+ 				Dev Status
+ 			</div>
+
+			<div id="dev-widget-stats-container" class="p-4 max-h-72 overflow-y-auto">
+				<!-- Stats will be rendered here -->
+				<div class="flex justify-between items-center py-2.5 border-b border-gray-800">
+					<span>Loading stats...</span>
+				</div>
+			</div>
+
+			<div class="grid grid-cols-2 border-t border-gray-700 bg-gray-800/50">
+				<button
+ 					id="dev-widget-restart-btn"
+ 					class="py-3 px-4 text-amber-400 font-medium text-center
+                           border-r border-gray-700
+                           hover:bg-gray-700/50 active:bg-gray-700/80 transition-colors"
+				>
+ 					Restart App
+ 				</button>
+				<button
+ 					id="dev-widget-reload-btn"
+ 					class="py-3 px-4 text-blue-400 font-medium text-center
+                           hover:bg-gray-700/50 active:bg-gray-700/80 transition-colors"
+				>
+ 					Reload Page
+ 				</button>
+			</div>
+		</div>
+
+		<!-- Toggle Button -->
+		<div
+ 			id="dev-widget-toggle"
+ 			class="flex items-center py-2.5 px-4 mt-2 bg-gray-900 text-white
+                    border border-gray-700 rounded-full cursor-pointer shadow-lg
+                    hover:shadow-xl hover:-translate-y-0.5
+                    transition-all duration-200 ease-in-out"
+		>
+			<div
+ 				id="dev-widget-status-dot"
+ 				class="w-3 h-3 rounded-full bg-gray-500 mr-2.5
+                      border border-gray-400/50
+                      transition-colors duration-300"
+			></div>
+			<span id="dev-widget-status-text" class="font-medium">Connecting...</span>
+		</div>
+	</div>
+
+	<!-- All client-side logic is now self-contained in this script block -->
+	<script>
+		(function() {
+			// This IIFE (Immediately Invoked Function Expression) encapsulates all our JS
+			// to avoid polluting the global scope.
+
+			const ssePort = "7331"; // Must match your Go config in devtool.go
+			const sseUrl = `http://localhost:${ssePort}/events`;
+			const actionsUrl = `http://localhost:${ssePort}/actions`;
+
+			let processStats = {}; // In-memory store for stats
+			let systemStats = {};
+
+			// --- UI Update Functions ---
+
+			function updateStatus(status) {
+				const dot = document.getElementById("dev-widget-status-dot");
+				const text = document.getElementById("dev-widget-status-text");
+				if (!dot || !text) return; // Exit if elements aren't ready
+
+				// We use inline styles for dynamic colors to avoid Tailwind purge issues
+				// and for simplicity.
+				switch (status) {
+					case "ok":
+						dot.style.backgroundColor = "#28a745"; // green-500
+						text.textContent = "Running";
+						break;
+					case "building":
+						dot.style.backgroundColor = "#ffc107"; // amber-400
+						text.textContent = "Building...";
+						break;
+					case "error":
+						dot.style.backgroundColor = "#dc3545"; // red-600
+						text.textContent = "Build Error";
+						break;
+					default:
+						dot.style.backgroundColor = "#888"; // gray-500
+						text.textContent = "Unknown";
+				}
+			}
+
+			function renderStats() {
+				const container = document.getElementById("dev-widget-stats-container");
+				if (!container) return;
+
+				let html = "";
+
+				// System Stats First
+				if (systemStats.cpu !== undefined) {
+					html += `
+                        <div class="flex justify-between items-center py-2.5 border-b border-gray-800 last:border-b-0">
+                          <div class="font-medium">SYSTEM</div>
+                          <div class="font-mono text-gray-400">
+                            <span class="text-gray-100 font-medium w-12 inline-block text-right">${ systemStats.cpu.toFixed(1) }%</span> CPU /
+                            <span class="text-gray-100 font-medium w-12 inline-block text-right">${ systemStats.mem_perc.toFixed(1) }%</span> Mem
+                          </div>
+                        </div>
+                      `;
+				}
+
+				// Then Process Stats, sorted alphabetically
+				Object.values(processStats)
+					.sort((a, b) => a.name.localeCompare(b.name))
+					.forEach((proc) => {
+						html += `
+                        <div class="flex justify-between items-center py-2.5 border-b border-gray-800 last:border-b-0">
+                          <div class="font-medium">
+                            ${ proc.name }
+                            <span class="text-xs text-gray-500 ml-1">(PID: ${ proc.pid })</span>
+                          </div>
+                          <div class="font-mono text-gray-400">
+                            <span class="text-gray-100 font-medium w-12 inline-block text-right">${ proc.cpu.toFixed(1) }%</span> CPU /
+                            <span class="text-gray-100 font-medium w-12 inline-block text-right">${ proc.mem_mb.toFixed(0) }</span> MB
+                          </div>
+                        </div>
+                      `;
+					});
+                
+                if (html === "") {
+                    // Show a loading state if no stats have arrived yet
+                    html = `
+                        <div class="flex justify-between items-center py-2.5 border-b border-gray-800">
+                          <span>Loading stats...</span>
+                        </div>
+                      `;
+                }
+				container.innerHTML = html;
+			}
+
+			function updateStats(stats) {
+				if (stats.name === "SYSTEM") {
+					systemStats = stats;
+				} else {
+					processStats[stats.name] = stats;
+				}
+				renderStats(); // Re-render the stats panel
+			}
+
+			// --- Action Handlers ---
+
+			function addEventHandlers() {
+				// Use querySelector for robustness
+				const widget = document.getElementById("dev-widget");
+				const toggle = document.getElementById("dev-widget-toggle");
+				const restartBtn = document.getElementById("dev-widget-restart-btn");
+				const reloadBtn = document.getElementById("dev-widget-reload-btn");
+
+				if (!widget || !toggle || !restartBtn || !reloadBtn) {
+					console.error("[Dev-Widget] Failed to find UI elements.");
+					return;
+				}
+
+				// Toggle the 'open' class on the root element
+				toggle.addEventListener("click", () => {
+					widget.classList.toggle("open");
+				});
+
+				// Browser page reload
+				reloadBtn.addEventListener("click", () => {
+					console.log("[Dev-Widget] Reloading page...");
+					window.location.reload();
+				});
+
+				// Trigger app restart on server
+				restartBtn.addEventListener("click", async () => {
+					console.log("[Dev-Widget] Requesting app restart...");
+					updateStatus("building"); // Optimistic update
+					try {
+						const response = await fetch(`${actionsUrl}/restart-app`, { method: "POST" });
+						if (!response.ok) {
+							throw new Error(`Server responded with ${response.status}`);
+						}
+						// Server will send 'status:ok' and 'reload-page' when ready
+					} catch (error) {
+						console.error("[Dev-Widget] Restart request failed:", error);
+						updateStatus("error"); // Show error if fetch failed
+					}
+				});
+			}
+
+			// --- SSE Connection ---
+
+			function connect() {
+				console.log(`[Dev-Widget] Connecting to ${sseUrl}`);
+				const sse = new EventSource(sseUrl);
+
+				sse.onopen = function() {
+					console.log("[Dev-Widget] SSE connection established.");
+				};
+
+				sse.onmessage = function(e) {
+					const [type, ...payloadParts] = e.data.split(":");
+					const payload = payloadParts.join(":"); // Re-join payload
+
+					switch (type) {
+						case "reload-page":
+							console.log("[Dev-Widget] Received 'reload-page', reloading...");
+							window.location.reload();
+							break;
+						case "reload-css":
+							console.log("[Dev-Widget] Received 'reload-css', reloading CSS...");
+							// Find all CSS links and add a cache-busting query param
+							document.querySelectorAll('link[rel="stylesheet"]').forEach((link) => {
+								const newHref = new URL(link.href);
+								newHref.searchParams.set("_", new Date().getTime());
+								link.href = newHref.href;
+							});
+							break;
+						case "status":
+							console.log(`[Dev-Widget] Received status: ${payload}`);
+							updateStatus(payload);
+							break;
+						case "stats":
+							// If this is the first stat, update status from "Connecting..."
+							if (document.getElementById("dev-widget-status-text").textContent === "Connecting...") {
+								updateStatus("ok"); // Assume ok if we get stats
+							}
+							try {
+								updateStats(JSON.parse(payload));
+							} catch (error) {
+								console.error("[Dev-Widget] Failed to parse stats JSON:", payload, error);
+							}
+							break;
+					}
+				};
+
+				sse.onerror = function(e) {
+					console.error("[Dev-Widget] SSE connection lost. Retrying in 3s...");
+					updateStatus("error"); // Show error state
+					sse.close();
+					setTimeout(connect, 3000); // Attempt to reconnect
+				};
+			}
+
+			// --- Initialization ---
+
+			// Wait for the DOM to be ready before adding listeners
+			if (document.readyState === "loading") {
+				document.addEventListener("DOMContentLoaded", () => {
+					addEventHandlers();
+					connect();
+				});
+			} else {
+				// DOM is already ready
+				addEventHandlers();
+				connect();
+			}
+		})();
+	</script>
+}
